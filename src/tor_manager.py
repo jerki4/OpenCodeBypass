@@ -54,6 +54,38 @@ def test_socks5_alive(port: int, host: str = "127.0.0.1", timeout: float = 1.2) 
         return False
 
 
+def tor_bootstrap_progress(port: int | None = None) -> int | None:
+    """Bootstrap progress (0..100) from Tor's control port, or None when it can't be queried.
+
+    A SOCKS greeting only proves the listener is up. On a DPI-filtered network Tor can sit at
+    "14% (handshake)" forever while still answering that greeting, and every SOCKS CONNECT then
+    hangs until the caller times out (that is the ~17 s per-request stall).
+    """
+    if port is None:
+        port = TOR_CONTROL_PORT
+    res = tor_control(["GETINFO status/bootstrap-phase"], port=port)
+    if not res or res[0][0] != 250:
+        return None
+    for line in res[0][1]:
+        if "PROGRESS=" in line:
+            try:
+                return int(line.split("PROGRESS=", 1)[1].split()[0])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def tor_ready(port: int = TOR_DEFAULT_SOCKS_PORT) -> bool:
+    """True when Tor can actually carry traffic, not just accept a SOCKS greeting."""
+    if not test_socks5_alive(port):
+        return False
+    progress = tor_bootstrap_progress()
+    if progress is None:
+        # Not our portable Tor (Tor Browser / a system daemon): trust the SOCKS handshake.
+        return True
+    return progress >= 100
+
+
 _TOR_EXE = "tor.exe" if IS_WINDOWS else "tor"
 
 
@@ -116,9 +148,10 @@ def find_tor_exe() -> Path | None:
 
 def get_active_tor_target() -> tuple[str, int] | None:
     """Return (host, port) of the first live Tor SOCKS service (portable, Tor Browser, or daemon)."""
-    # Prefer Tor Browser if user already has it running
+    # Prefer Tor Browser if user already has it running. A Tor stuck at 14% is not "live":
+    # its SOCKS port answers, but no CONNECT ever completes.
     for p in (TOR_BROWSER_SOCKS_PORT, TOR_DEFAULT_SOCKS_PORT):
-        if test_socks5_alive(p):
+        if tor_ready(p):
             return ("127.0.0.1", p)
     return None
 
@@ -231,8 +264,15 @@ def start_portable_tor() -> tuple[bool, str]:
     """Start the portable Tor process in the background."""
     if test_socks5_alive(TOR_DEFAULT_SOCKS_PORT) or test_socks5_alive(TOR_BROWSER_SOCKS_PORT):
         target = get_active_tor_target()
-        return True, L(f"Tor is already running on {target[0]}:{target[1]}",
-                       f"Tor ya está en marcha en {target[0]}:{target[1]}")
+        if target:
+            return True, L(f"Tor is already running on {target[0]}:{target[1]}",
+                           f"Tor ya está en marcha en {target[0]}:{target[1]}")
+        # The listener is up but Tor never finished bootstrapping (DPI). Say so at once instead of
+        # starting a second daemon and letting every request hang until it times out.
+        progress = tor_bootstrap_progress()
+        pct = f"{progress}%" if progress is not None else "unknown progress"
+        return False, L(f"Tor is running but still not bootstrapped ({pct}) — the network is blocking it.",
+                        f"Tor está en marcha pero sin arrancar del todo ({pct}) — la red lo bloquea.")
 
     exe = find_tor_exe()
     if not exe:
@@ -287,15 +327,18 @@ def start_portable_tor() -> tuple[bool, str]:
     except Exception as exc:
         return False, L(f"Couldn't start {_TOR_EXE}: {exc}", f"No se pudo iniciar {_TOR_EXE}: {exc}")
 
-    # Wait for SOCKS port to open (up to 25s for first bootstrap)
+    # Wait for the SOCKS port to open AND Tor to bootstrap (up to 25s). An open port alone is
+    # not enough: on a filtered network Tor stalls before it can carry any traffic.
     for _ in range(25):
-        if test_socks5_alive(TOR_DEFAULT_SOCKS_PORT):
+        if tor_ready(TOR_DEFAULT_SOCKS_PORT):
             return True, L(f"Tor started on 127.0.0.1:{TOR_DEFAULT_SOCKS_PORT}",
                            f"Tor iniciado en 127.0.0.1:{TOR_DEFAULT_SOCKS_PORT}")
         time.sleep(1.0)
 
-    return False, L(f"Tor started (PID {proc.pid}) but port 9050 didn't answer in time.",
-                    f"Tor arrancó (PID {proc.pid}) pero el puerto 9050 no respondió a tiempo.")
+    progress = tor_bootstrap_progress()
+    pct = f"{progress}%" if progress is not None else "no answer"
+    return False, L(f"Tor started (PID {proc.pid}) but didn't bootstrap in time ({pct}).",
+                    f"Tor arrancó (PID {proc.pid}) pero no terminó de arrancar a tiempo ({pct}).")
 
 
 def stop_portable_tor() -> tuple[bool, str]:
