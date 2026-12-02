@@ -246,8 +246,21 @@ def start_portable_tor() -> tuple[bool, str]:
     TOR_DATA_DIR.mkdir(parents=True, exist_ok=True)
     TOR_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
-    args = [
-        str(exe),
+    args = [str(exe)]
+    if not IS_WINDOWS:
+        # A system Tor ships /etc/tor/torrc, usually with `User tor`. That only parses when
+        # Tor is started as root ("If you set the User option, you must start Tor as root"),
+        # and this app starts Tor as the desktop user, so point -f at an empty torrc of our
+        # own. Without it the daemon dies before the SOCKS port ever opens.
+        torrc = TOR_DATA_DIR / "torrc"
+        try:
+            if not torrc.is_file():
+                torrc.write_text("# managed by OpenCodeBypass; options below are passed on the command line\n",
+                                 encoding="utf-8")
+            args += ["-f", str(torrc)]
+        except OSError:
+            pass
+    args += [
         "--SocksPort",
         f"127.0.0.1:{TOR_DEFAULT_SOCKS_PORT}",
         "--ControlPort",
