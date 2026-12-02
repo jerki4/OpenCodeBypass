@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from ouc_common import DEST_DIR, IS_WINDOWS, LANE_DIR, ensure_dirs, run_hidden
+from ouc_common import DEST_DIR, IS_LINUX, IS_WINDOWS, LANE_DIR, ensure_dirs, run_hidden
 
 ICON_DIR = DEST_DIR / "vpn_icons"
 MANUAL_FILE = LANE_DIR / "vpn_manual.json"
@@ -76,6 +76,94 @@ CATALOG: list[dict] = [
      "match": r"^bitdefender vpn", "adapter": r"bitdefender vpn", "service": r"^bdvpn|bitdefender vpn"},
 ]
 CATALOG_BY_ID = {v["id"]: v for v in CATALOG}
+
+# Linux: the same apps, where their packages put them. "exe" is the window app (for launch_app and its icon),
+# "cli" is the command line that changes server, "desktop" matches the .desktop file's Name.
+LINUX_APPS: dict[str, dict] = {
+    "proton": {"exe": ["/usr/bin/protonvpn-app", "/opt/protonvpn/protonvpn-app"],
+               "cli": "", "desktop": r"^proton ?vpn"},
+    "norton": {"exe": [], "cli": "", "desktop": r"^norton"},
+    "windscribe": {"exe": ["/usr/bin/windscribe"], "cli": "windscribe-cli", "desktop": r"^windscribe"},
+    "tunnelbear": {"exe": ["/usr/bin/tunnelbear"], "cli": "", "desktop": r"^tunnelbear"},
+    "hideme": {"exe": [], "cli": "", "desktop": r"^hide\.me"},
+    "planet": {"exe": [], "cli": "", "desktop": r"planet ?vpn"},
+    "hotspotshield": {"exe": [], "cli": "", "desktop": r"hotspot ?shield"},
+    "nordvpn": {"exe": ["/usr/bin/nordvpn", "/opt/nordvpn/nordvpn"], "cli": "nordvpn", "desktop": r"^nordvpn"},
+    "surfshark": {"exe": ["/usr/bin/surfshark"], "cli": "surfshark", "desktop": r"^surfshark"},
+    "expressvpn": {"exe": ["/usr/bin/expressvpn"], "cli": "expressvpn", "desktop": r"^expressvpn"},
+    "cyberghost": {"exe": ["/usr/bin/cyberghostvpn"], "cli": "cyberghostvpn", "desktop": r"^cyberghost"},
+    "pia": {"exe": ["/usr/bin/piactl"], "cli": "piactl", "desktop": r"^private internet access|^pia"},
+    "mullvad": {"exe": ["/usr/bin/mullvad-gui", "/opt/Mullvad VPN/mullvad-vpn"], "cli": "mullvad",
+                "desktop": r"^mullvad"},
+    "avast": {"exe": [], "cli": "", "desktop": r"^avast"},
+    "avg": {"exe": [], "cli": "", "desktop": r"^avg"},
+    "kaspersky": {"exe": [], "cli": "", "desktop": r"^kaspersky"},
+    "bitdefender": {"exe": [], "cli": "", "desktop": r"^bitdefender"},
+}
+
+_DESKTOP_DIRS = ("/usr/share/applications", "/usr/local/share/applications",
+                 str(Path.home() / ".local" / "share" / "applications"), "/var/lib/flatpak/exports/share/applications")
+_ICON_DIRS = ("/usr/share/icons/hicolor/128x128/apps", "/usr/share/icons/hicolor/64x64/apps",
+              "/usr/share/icons/hicolor/48x48/apps", "/usr/share/icons/hicolor/32x32/apps",
+              "/usr/share/pixmaps", "/usr/share/icons/Adwaita/128x128/apps",
+              "/usr/share/icons/Adwaita/64x64/apps", str(Path.home() / ".local" / "share" / "icons"))
+_linux_cache: dict | None = None
+
+
+def _desktop_entry_value(text: str, key: str) -> str:
+    m = re.search(rf"^{key}=(.*)$", text, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def _icon_file(name: str) -> str:
+    """The PNG a .desktop Icon= points at ('' when only an SVG/theme name exists)."""
+    if not name:
+        return ""
+    if name.startswith("/") and Path(name).is_file():
+        return name
+    for d in _ICON_DIRS:
+        for ext in (".png",):
+            p = Path(d) / f"{name}{ext}"
+            if p.is_file():
+                return str(p)
+    return ""
+
+
+def _linux_scan() -> dict:
+    """Installed VPN apps on Linux, keyed by catalog id: {name, version, location, icon, cli}."""
+    global _linux_cache
+    if _linux_cache is not None:
+        return _linux_cache
+    found: dict[str, dict] = {}
+    for d in _DESKTOP_DIRS:
+        try:
+            entries = list(Path(d).glob("*.desktop"))
+        except OSError:
+            continue
+        for f in entries:
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            name = _desktop_entry_value(text, "Name")
+            if not name:
+                continue
+            for vid, info in LINUX_APPS.items():
+                if vid in found or not re.search(info["desktop"], name, re.I):
+                    continue
+                found[vid] = {"name": name, "version": "", "location": "",
+                              "icon": _icon_file(_desktop_entry_value(text, "Icon")),
+                              "exe": ""}
+    for vid, info in LINUX_APPS.items():
+        exe = next((p for p in info["exe"] if Path(p).is_file()), "")
+        cli = shutil.which(info["cli"]) if info.get("cli") else ""
+        if vid in found:
+            found[vid]["exe"] = exe or (cli or "")
+        elif exe or cli:
+            found[vid] = {"name": CATALOG_BY_ID[vid]["name"], "version": "", "location": "",
+                          "icon": "", "exe": exe or cli}
+    _linux_cache = found
+    return found
 
 # WireGuard files (.conf) run by opencodebypass itself through wireproxy (see wg_manager): Proton VPN Free and any
 # VPN that gives WireGuard files. Not an installed app, so it's always offered.
@@ -257,7 +345,7 @@ def vpn_exit_ip(vpn_id: str, timeout: float = 8.0) -> str:
         import wg_manager
         return wg_manager.exit_ip(timeout)
     bind = vpn_bind_address(vpn_id, max_age=0)
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    curl = shutil.which("curl")
     if not bind or not curl:
         return ""
     for ep in ("https://cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"):
@@ -275,6 +363,9 @@ def vpn_exit_ip(vpn_id: str, timeout: float = 8.0) -> str:
 # Installed apps
 
 def _uninstall_entries() -> list[dict]:
+    if IS_LINUX:
+        return [{"name": v["name"], "version": v["version"], "location": v["location"],
+                 "icon": v["icon"], "exe": v["exe"]} for v in _linux_scan().values()]
     if not IS_WINDOWS:
         return []
     import winreg
@@ -306,6 +397,13 @@ def _uninstall_entries() -> list[dict]:
 
 
 def _service_names() -> list[str]:
+    if IS_LINUX:
+        try:
+            res = run_hidden(["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--plain"],
+                             timeout=6.0)
+            return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        except Exception:
+            return []
     if not IS_WINDOWS:
         return []
     try:
@@ -329,6 +427,16 @@ def _exe_from_icon_value(raw: str) -> str:
 
 def _find_exe(vpn: dict, entry: dict | None) -> str:
     import os
+    if IS_LINUX:
+        for path in (entry or {}).get("exe", "").split("\0"):
+            if path and Path(path).is_file():
+                return path
+        info = LINUX_APPS.get(vpn["id"], {})
+        for path in info.get("exe", []):
+            if Path(path).is_file():
+                return path
+        cli = shutil.which(info["cli"]) if info.get("cli") else ""
+        return cli or ""
     for rel in vpn.get("exe", []):
         for base in (os.environ.get("ProgramFiles", r"C:\Program Files"),
                      os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
@@ -351,6 +459,17 @@ def _find_exe(vpn: dict, entry: dict | None) -> str:
 # Real app icons (taken from the app's own .exe, never drawn by us)
 
 def _extract_icon_png(exe: str, out: Path, size: int = 64) -> bool:
+    if IS_LINUX:
+        # The package ships its own PNG; copy it as-is (no drawing, no recolouring).
+        src = exe if (exe and exe.lower().endswith(".png")) else _icon_file(Path(exe).stem if exe else "")
+        if not src or not Path(src).is_file():
+            return False
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, out)
+            return True
+        except OSError:
+            return False
     if not IS_WINDOWS or not exe or not Path(exe).is_file():
         return False
     import ctypes
@@ -494,7 +613,8 @@ def detect(with_icons: bool = True) -> list[dict]:
         if not installed:
             continue
         exe = _find_exe(vpn, entry)
-        found.append(_item(vpn, ad, exe, version=(entry or {}).get("version", ""), with_icons=with_icons))
+        found.append(_item(vpn, ad, exe, version=(entry or {}).get("version", ""), with_icons=with_icons,
+                           icon_src=(entry or {}).get("icon", "")))
     for m in load_manual():
         vpn = {"adapter": "", **m}
         ad = _adapter_for(vpn, adapters) if vpn.get("adapter_name") else None
@@ -516,14 +636,15 @@ def wireguard_item() -> dict:
             "ready": bool(wg_manager.find_exe())}
 
 
-def _item(vpn: dict, ad: dict | None, exe: str, version: str = "", with_icons: bool = True) -> dict:
+def _item(vpn: dict, ad: dict | None, exe: str, version: str = "", with_icons: bool = True,
+          icon_src: str = "") -> dict:
     connected = bool(ad and ad["up"] and (ad["v4"] or ad["v6"]))
     return {
         "id": vpn["id"], "name": vpn["name"], "plan": vpn.get("plan", ""), "version": version,
         "installed": True, "connected": connected,
         "adapter": (ad or {}).get("name", ""),
         "ip": ((ad or {}).get("v4") or (ad or {}).get("v6") or [""])[0] if connected else "",
-        "exe": exe, "icon": icon_data_uri(vpn["id"], exe) if (with_icons and exe) else "",
+        "exe": exe, "icon": icon_data_uri(vpn["id"], icon_src or exe) if with_icons else "",
         "manual": bool(vpn.get("manual")),
     }
 
@@ -546,6 +667,9 @@ def cli_exe(vpn_id: str) -> str:
     """The VPN app's command-line program, if it has one and it's installed ('' otherwise)."""
     import os
     vpn = get_vpn(vpn_id) or {}
+    if IS_LINUX:
+        name = (LINUX_APPS.get(vpn_id) or {}).get("cli")
+        return shutil.which(name) if name else ""
     for rel in (vpn.get("cli") or {}).get("exe", []):
         for base in (os.environ.get("ProgramFiles", r"C:\Program Files"),
                      os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):

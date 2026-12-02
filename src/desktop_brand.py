@@ -27,7 +27,7 @@ import struct
 import time
 from pathlib import Path
 
-from ouc_common import DEST_DIR, LOCAL_APPDATA, L, append_log
+from ouc_common import DEST_DIR, IS_WINDOWS, LOCAL_APPDATA, L, append_log, find_opencode_desktop
 
 SETTING_KEY = "desktop_brand"
 MARKER = "opencodebypass-wordmark"
@@ -186,7 +186,26 @@ def _integrity(data: bytes) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- finding OpenCode
+def _desktop_exe() -> Path | None:
+    """The OpenCode Desktop executable (the Electron app, not the CLI), or None when it isn't installed."""
+    if IS_WINDOWS:
+        d = desktop_dir()
+        return d / "OpenCode.exe" if d else None
+    try:
+        found = find_opencode_desktop()
+    except Exception:
+        found = None
+    return Path(found) if found else None
+
+
 def desktop_dir() -> Path | None:
+    if not IS_WINDOWS:
+        # Linux: the .deb/.rpm unpacks the app under /opt or /usr/lib; the asar always sits beside the exe.
+        exe = _desktop_exe()
+        if exe is None:
+            return None
+        d = exe.parent
+        return d if (d / "resources" / "app.asar").is_file() else None
     for d in (LOCAL_APPDATA / "Programs" / "ai.opencode.desktop", LOCAL_APPDATA / "Programs" / "OpenCode",
               Path(r"C:\Program Files\OpenCode"), Path(r"C:\Program Files\ai.opencode.desktop")):
         if (d / "resources" / "app.asar").is_file() and (d / "OpenCode.exe").is_file():
@@ -213,17 +232,31 @@ def _asar_integrity_enabled(exe: Path) -> bool | None:
 def desktop_running() -> bool:
     try:
         import psutil
-        d = desktop_dir()
-        exe = str(d / "OpenCode.exe").lower() if d else ""
+        exe = _desktop_exe()
+        target = str(exe.resolve()).lower() if exe else ""
+        names = {"opencode.exe"} if IS_WINDOWS else {"ai.opencode", "opencode-desktop", "opencode-electron",
+                                                     "ai.opencode.desktop", "opencode"}
         for p in psutil.process_iter(["name", "exe"]):
             try:
-                if (p.info.get("name") or "").lower() == "opencode.exe" and (not exe or (p.info.get("exe") or "").lower() == exe):
+                name = (p.info.get("name") or "").lower()
+                path = (p.info.get("exe") or "").lower()
+                if target:
+                    if path and (path == target or path.startswith(target.rsplit(os.sep, 1)[0] + os.sep)):
+                        return True
+                    continue
+                if name in names:
                     return True
             except Exception:
                 pass
     except Exception:
         return True  # can't tell: assume it is, never patch under it
     return False
+
+
+def _patching_blocked() -> bool:
+    """True when the asar must be left alone (no Desktop, or Electron's integrity fuse is on)."""
+    exe = _desktop_exe()
+    return exe is None or _asar_integrity_enabled(exe) is not False
 
 
 def setting_enabled() -> bool:
@@ -384,7 +417,7 @@ def _set_state(wordmark: bool | None = None, banner: bool | None = None,
     if desktop_running():
         return False, L("OpenCode Desktop is open; it will be done the next time it's closed.",
                         "OpenCode Desktop está abierto; se hará la próxima vez que se cierre.")
-    if _asar_integrity_enabled(d / "OpenCode.exe") is not False:
+    if _patching_blocked():
         return False, L("This OpenCode version protects its files, so opencodebypass leaves it alone.",
                         "Esta versión de OpenCode protege sus archivos, así que opencodebypass no la toca.")
     asar = d / "resources" / "app.asar"
@@ -551,7 +584,7 @@ def pending() -> bool:
         d = desktop_dir()
         if not d or not desktop_running():
             return False
-        if _asar_integrity_enabled(d / "OpenCode.exe") is not False:
+        if _patching_blocked():
             return False  # it would never be done, so a restart wouldn't help
         info = _inspect(d / "resources" / "app.asar")
         want_w, want_b, want_x = setting_enabled(), banner_setting_enabled(), extras_setting_enabled()

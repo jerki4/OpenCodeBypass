@@ -75,7 +75,7 @@ _lock = threading.Lock()
 _VER_RE = re.compile(r"^\d{1,4}(\.\d{1,4}){0,3}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _ORDER_RE = re.compile(r"o_[a-z0-9]{10}")
-_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7fвЂ‹-вЂЏвЂЄ-вЂ®вЃ¦-вЃ©]")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2066-\u2069]")
 
 
 # ---------------------------------------------------------------- validation
@@ -211,6 +211,8 @@ def spanish() -> bool:
         from ouc_common import ui_lang
         return ui_lang() == "es"
     except Exception:
+        if sys.platform != "win32":
+            return False
         try:
             return (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x0A
         except Exception:

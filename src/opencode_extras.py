@@ -27,11 +27,12 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import tarfile
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from ouc_common import DEST_DIR, append_log
+from ouc_common import DEST_DIR, IS_WINDOWS, append_log
 
 PORT = int(os.environ.get("OUC_EXTRAS_PORT", "41993"))
 ALLOWED_ORIGINS = {"oc://renderer"}
@@ -45,6 +46,14 @@ WHISPER_ZIP = {
     "sha256": "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb",
     "size": 8928640,
 }
+# Same whisper.cpp build, packaged for Linux x86_64: a tar.gz of the CLI plus its shared objects.
+WHISPER_TAR = {
+    "url": "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-ubuntu-x64.tar.gz",
+    "sha256": "a72becf15d7917f990f6313867a52638b82b7f9ef237fb0c980dac56a135781c",
+    "size": 10364195,
+}
+WHISPER_PKG = WHISPER_ZIP if IS_WINDOWS else WHISPER_TAR
+EXE_NAME = "whisper-cli.exe" if IS_WINDOWS else "whisper-cli"
 MODELS = {
     "small": {
         "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
@@ -97,13 +106,13 @@ def _model_path() -> Path:
 
 
 def voice_installed() -> bool:
-    return (_bin_dir() / "whisper-cli.exe").is_file() and _model_path().is_file()
+    return (_bin_dir() / EXE_NAME).is_file() and _model_path().is_file()
 
 
 def voice_status() -> dict:
     with _state_lock:
         st = dict(_state)
-    need = WHISPER_ZIP["size"] + MODELS[MODEL]["size"]
+    need = WHISPER_PKG["size"] + MODELS[MODEL]["size"]
     return {"ok": True, "installed": voice_installed(), "downloading": st["downloading"], "done": st["done"],
             "total": st["total"] or need, "size_mb": round(need / 1e6), "error": st["error"], "stage": st["stage"]}
 
@@ -132,22 +141,45 @@ def _download(url: str, dest: Path, sha256: str, size: int, base_done: int) -> N
 def _install_worker() -> None:
     try:
         VOICE_DIR.mkdir(parents=True, exist_ok=True)
-        z, m = WHISPER_ZIP, MODELS[MODEL]
+        z, m = WHISPER_PKG, MODELS[MODEL]
         with _state_lock:
             _state.update(done=0, total=z["size"] + m["size"], error="", stage="program")
-        if not (_bin_dir() / "whisper-cli.exe").is_file():
-            zpath = VOICE_DIR / "whisper-bin-x64.zip"
+        if not (_bin_dir() / EXE_NAME).is_file():
+            zpath = VOICE_DIR / Path(z["url"]).name
             _download(z["url"], zpath, z["sha256"], z["size"], 0)
             tmp = VOICE_DIR / "bin.new"
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.mkdir()
-            with zipfile.ZipFile(zpath) as zf:
-                for info in zf.infolist():
-                    name = Path(info.filename).name
-                    if name == "whisper-cli.exe" or (name.endswith(".dll") and name != "SDL2.dll"):
-                        (tmp / name).write_bytes(zf.read(info))
-            if not (tmp / "whisper-cli.exe").is_file():
-                raise ValueError("whisper-cli.exe missing from the download")
+            if IS_WINDOWS:
+                with zipfile.ZipFile(zpath) as zf:
+                    for info in zf.infolist():
+                        name = Path(info.filename).name
+                        if name == "whisper-cli.exe" or (name.endswith(".dll") and name != "SDL2.dll"):
+                            (tmp / name).write_bytes(zf.read(info))
+            else:
+                # The tarball keeps libwhisper.so / libggml-base.so as symlinks into the versioned files.
+                # Unpack it whole (symlinks and all), then copy the resolved files flat next to the binary:
+                # whisper-cli finds them through $ORIGIN, so every name it asks for must be a real file.
+                with tempfile.TemporaryDirectory(dir=str(VOICE_DIR)) as unpack:
+                    with tarfile.open(zpath, "r:gz") as tf:
+                        if hasattr(tarfile, "data_filter"):
+                            tf.extractall(unpack, filter="data")
+                        else:
+                            tf.extractall(unpack)
+                    root = Path(unpack)
+                    for src in root.rglob("*"):
+                        name = src.name
+                        if name != EXE_NAME and not (name.startswith("lib") and ".so" in name):
+                            continue
+                        try:
+                            data = src.read_bytes()   # follows the symlink to the real library
+                        except OSError:
+                            continue
+                        target = tmp / name
+                        target.write_bytes(data)
+                        target.chmod(0o755)
+            if not (tmp / EXE_NAME).is_file():
+                raise ValueError(f"{EXE_NAME} missing from the download")
             shutil.rmtree(_bin_dir(), ignore_errors=True)
             os.replace(tmp, _bin_dir())
             zpath.unlink(missing_ok=True)
@@ -188,7 +220,12 @@ def voice_remove() -> dict:
 
 # ---------------------------------------------------------------------------------------------- voice: transcribe
 def _short(p: Path) -> str:
-    """8.3 path, so whisper.cpp opens files under a user folder with accents (e.g. C:\\Users\\José)."""
+    """8.3 path, so whisper.cpp opens files under a user folder with accents (e.g. C:\\Users\\José).
+
+    Windows-only: the Linux build reads UTF-8 paths as-is, and the .so loader needs none of this.
+    """
+    if not IS_WINDOWS:
+        return str(p)
     try:
         import ctypes
         buf = ctypes.create_unicode_buffer(1024)
@@ -212,10 +249,10 @@ def transcribe(wav: bytes, lang: str = "auto") -> dict:
             with os.fdopen(fd, "wb") as f:
                 f.write(wav)
             t0 = time.time()
-            cmd = [str(_bin_dir() / "whisper-cli.exe"), "-m", _short(_model_path()), "-f", _short(Path(tmp)),
+            cmd = [str(_bin_dir() / EXE_NAME), "-m", _short(_model_path()), "-f", _short(Path(tmp)),
                    "-l", lang, "-nt", "-np", "-t", str(threads)]
-            r = subprocess.run(cmd, cwd=str(_bin_dir()), capture_output=True, timeout=600,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if IS_WINDOWS else {}
+            r = subprocess.run(cmd, cwd=str(_bin_dir()), capture_output=True, timeout=600, **extra)
             out = r.stdout.decode("utf-8", errors="replace")
             if r.returncode != 0:
                 _log(f"whisper failed ({r.returncode}): {r.stderr.decode('utf-8', 'replace')[-400:]}")

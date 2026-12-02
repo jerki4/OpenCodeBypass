@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,20 +36,31 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0)
+from ouc_common import (
+    DEST_DIR,
+    GUARD_LOG_FILE,
+    IS_LINUX,
+    IS_WINDOWS,
+    OPENCODE_LOG_FILE,
+    SERVICE_PROXY_PORT,
+    find_opencode_cli,
+)
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) if IS_WINDOWS else 0
 
 TITLE = "OpenCodeBypass by Unkn0Wms1337"
 
-LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-DEST_DIR = LOCAL_APPDATA / "opencodebypass"
-GUARD_LOG = DEST_DIR / "guard" / "guard.log"
-OPENCODE_LOG = Path.home() / ".local" / "share" / "opencode" / "log" / "opencode.log"
+GUARD_LOG = GUARD_LOG_FILE
+OPENCODE_LOG = OPENCODE_LOG_FILE
 SERVICE_FILE = Path.home() / ".config" / "opencode" / "service.json"
 
-PROXY_PORT = 41987
+PROXY_PORT = SERVICE_PROXY_PORT
 PROXY_URL = f"http://127.0.0.1:{PROXY_PORT}"
 PROXY_ARGS = f"--proxy-server={PROXY_URL} --proxy-bypass-list=127.0.0.1;localhost;::1;*.local"
+PROXY_ENV_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")
+NO_PROXY_KEYS = ("NO_PROXY", "no_proxy")
+NO_PROXY_VALUE = "127.0.0.1,localhost,::1"
 WORKERS = (("keeper", "warp_keeper.py"), ("guard", "zen_guard.py"))
 
 # "rotated #12: old -> new" (WARP), "Tor rotated #3: old -> new (msg)", "Custom proxy rotated #4: msg"
@@ -93,24 +106,42 @@ _guard_offset: int | None = None
 _oc_offset: int | None = None
 _resume = False
 _startup_done = False
-_target_exe: Path | None = None   # OpenCode.exe this run is looking after
+_target_exe: Path | None = None   # OpenCode process this run is looking after
+_has_desktop = False              # true when the target is OpenCode Desktop (Electron), false for the CLI
 _opencode_restarting = False      # true while this program itself closes/restarts OpenCode
+
+
+def _wait_key(seconds: float = 30.0) -> None:
+    """Wait for one key press at most `seconds`, never forever (the Windows console has no X button)."""
+    if not (sys.stdin and sys.stdin.isatty()):
+        return
+    deadline = time.time() + seconds
+    if IS_WINDOWS:
+        try:
+            import msvcrt
+            while time.time() < deadline:
+                if msvcrt.kbhit():
+                    msvcrt.getwch()
+                    return
+                time.sleep(0.2)
+        except Exception:
+            pass
+        return
+    try:
+        import select
+        while time.time() < deadline:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.2)
+            if ready:
+                sys.stdin.read(1)
+                return
+    except Exception:
+        pass
 
 
 def _fatal(message: str) -> int:
     print(message, flush=True)
     # The window has no X button, so never wait forever: notice a key press, but leave on our own.
-    if sys.stdin and sys.stdin.isatty():
-        try:
-            import msvcrt
-            deadline = time.time() + 30.0
-            while time.time() < deadline:
-                if msvcrt.kbhit():
-                    msvcrt.getwch()
-                    break
-                time.sleep(0.2)
-        except Exception:
-            pass
+    _wait_key(30.0)
     try:
         if not _any_opencode_running():
             _wire_service_proxy(False)
@@ -277,8 +308,15 @@ def _clear() -> None:
                 return
         except Exception:
             pass
+    if _IS_WIN:
+        try:
+            os.system("cls")
+        except Exception:
+            pass
+        return
     try:
-        os.system("cls" if _IS_WIN else "clear")
+        sys.stdout.write("\x1b[H\x1b[2J\x1b[3J")
+        sys.stdout.flush()
     except Exception:
         pass
 
@@ -449,28 +487,38 @@ def _worker_running(name: str) -> bool:
 
 
 def _pythonw() -> str:
+    """Interpreter for the background workers: same one, without a console window where that exists."""
     exe = Path(sys.executable)
     if not getattr(sys, "frozen", False):
-        cand = exe.with_name("pythonw.exe")
-        if cand.is_file():
-            return str(cand)
+        if IS_WINDOWS:
+            cand = exe.with_name("pythonw.exe")
+            if cand.is_file():
+                return str(cand)
         return str(exe)
-    import shutil
-    found = shutil.which("pythonw") or shutil.which("python")
-    return found or ""
+    if IS_WINDOWS:
+        return shutil.which("pythonw") or shutil.which("python") or ""
+    return shutil.which("python3") or shutil.which("python") or sys.executable
 
 
 def _start_worker(name: str, script: str) -> None:
-    flags = NO_WINDOW | DETACHED
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, "--worker", name]
     else:
         cmd = [_pythonw(), str(SRC_DIR / "console_app.py"), "--worker", name]
+
+    base = dict(cwd=str(SRC_DIR), close_fds=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not IS_WINDOWS:
+        try:
+            subprocess.Popen(cmd, start_new_session=True, **base)
+        except Exception:
+            pass
+        return
+    flags = NO_WINDOW | DETACHED
     # BREAKAWAY_FROM_JOB keeps the worker alive if Windows put this console into a job object.
     for extra in (0x01000000, 0):
         try:
-            subprocess.Popen(cmd, cwd=str(SRC_DIR), creationflags=flags | extra, close_fds=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(cmd, creationflags=flags | extra, **base)
             return
         except Exception:
             continue
@@ -577,6 +625,45 @@ def _wire_service_proxy(enable: bool) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- OpenCode
+def _opencode_target() -> Path | None:
+    """The OpenCode process this console looks after.
+
+    Linux: OpenCode Desktop when installed (.deb/.rpm/AppImage), otherwise the real CLI.
+    Windows: OpenCode Desktop's exe, exactly as before.
+    """
+    if not IS_WINDOWS:
+        pinned = os.environ.get("OUC_REAL_BIN", "").strip()
+        if pinned and Path(pinned).is_file():
+            return Path(pinned)
+        try:
+            import desktop_brand
+            folder = desktop_brand.desktop_dir()
+        except Exception:
+            folder = None
+        if folder:
+            for name in ("ai.opencode", "opencode-desktop", "OpenCode", "opencode-electron"):
+                if (folder / name).is_file():
+                    return folder / name
+            return folder / "ai.opencode"
+        found = find_opencode_cli()
+        return Path(found) if found else None
+    try:
+        import desktop_brand
+        folder = desktop_brand.desktop_dir()
+    except Exception:
+        folder = None
+    return folder / "OpenCode.exe" if folder else None
+
+
+def _is_desktop_target(exe: Path | None) -> bool:
+    """True for OpenCode Desktop (Electron app.asar beside the exe), False for the plain CLI."""
+    if exe is None:
+        return False
+    if IS_WINDOWS:
+        return True
+    return (exe.parent / "resources" / "app.asar").is_file()
+
+
 def _desktop_processes(exe: Path) -> list:
     try:
         import psutil
@@ -585,14 +672,22 @@ def _desktop_processes(exe: Path) -> list:
     target = str(exe).lower()
     parent = str(exe.parent).lower() + os.sep
     found = []
-    for proc in psutil.process_iter(["name", "exe"]):
+    for proc in psutil.process_iter(["name", "exe", "cmdline"]):
         try:
             info = proc.info
-            if (info.get("name") or "").lower() != "opencode.exe":
-                continue
             path = (info.get("exe") or "").lower()
-            if path and path != target and not path.startswith(parent):
-                continue
+            if IS_WINDOWS:
+                if (info.get("name") or "").lower() != "opencode.exe":
+                    continue
+                if path and path != target and not path.startswith(parent):
+                    continue
+            else:
+                # The Linux CLI may be a launcher script, so the argv has to count too.
+                cmdline = " ".join(info.get("cmdline") or []).lower()
+                if not (path == target or target in cmdline):
+                    continue
+                if "opencodebypass" in cmdline:
+                    continue
             found.append(proc)
         except Exception:
             continue
@@ -605,8 +700,11 @@ def _close_opencode(exe: Path) -> bool:
         return True
     for proc in procs:
         try:
-            subprocess.run(["taskkill", "/PID", str(proc.pid)], capture_output=True, timeout=10,
-                           creationflags=NO_WINDOW)
+            if IS_WINDOWS:
+                subprocess.run(["taskkill", "/PID", str(proc.pid)], capture_output=True, timeout=10,
+                               creationflags=NO_WINDOW)
+            else:
+                os.kill(proc.pid, signal.SIGTERM)
         except Exception:
             pass
     import psutil
@@ -648,13 +746,37 @@ def _ensure_context_guard() -> None:
         pass
 
 
+def _proxy_env(proxied: bool) -> dict:
+    env = os.environ.copy()
+    for key in PROXY_ENV_KEYS + NO_PROXY_KEYS:
+        env.pop(key, None)
+    if proxied:
+        for key in PROXY_ENV_KEYS:
+            env[key] = PROXY_URL
+        for key in NO_PROXY_KEYS:
+            env[key] = NO_PROXY_VALUE
+    return env
+
+
 def _launch_opencode(exe: Path, proxied: bool) -> None:
     """Start OpenCode fully detached from this console.
 
     A process started normally inherits this console and Windows kills everything attached
     to it when the console window is closed - so OpenCode would close together with the
-    console. DETACHED_PROCESS gives it no console of ours at all.
+    console. DETACHED_PROCESS gives it no console of ours at all. On Linux the console is a
+    terminal, so the same idea is start_new_session=True and the proxy goes in the environment.
     """
+    if not IS_WINDOWS:
+        cmd = [str(exe)]
+        if proxied and _is_desktop_target(exe):
+            cmd += PROXY_ARGS.split()   # Electron ignores HTTPS_PROXY; Chromium switches work
+        try:
+            subprocess.Popen(cmd, cwd=str(exe.parent), env=_proxy_env(proxied),
+                             start_new_session=True, close_fds=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        return
     cmd = [str(exe)]
     if proxied:
         cmd += PROXY_ARGS.split()
@@ -831,17 +953,17 @@ def _resume_startup() -> None:
     """
     global _startup_done, _target_exe
     time.sleep(2.0)
-    try:
-        import desktop_brand
-        folder = desktop_brand.desktop_dir()
-    except Exception:
+    exe = _opencode_target()
+    if exe is None:
         _startup_done = True
         return
-    if not folder:
-        _startup_done = True
-        return
-    exe = folder / "OpenCode.exe"
     _target_exe = exe
+
+    if not _startup_done and not _has_desktop:
+        _ensure_workers()
+        _wire_service_proxy(_port_open(PROXY_PORT))
+        _startup_done = True
+        return
 
     if not _startup_done:
         if _close_opencode(exe):
@@ -864,6 +986,9 @@ def _resume_startup() -> None:
 
     # Start-up had finished: normally OpenCode is untouched. Only if it is gone
     # (e.g. it was still being restarted when the window closed) start it again.
+    # The plain CLI belongs to the user's terminal: never start or kill it from here.
+    if not _has_desktop:
+        return
     if _desktop_processes(exe):
         time.sleep(3.0)
         if _desktop_processes(exe):
@@ -918,14 +1043,11 @@ def _opencode_main_processes(exe: Path) -> list:
 
 
 def _any_opencode_running() -> bool:
-    try:
-        import psutil
-    except Exception:
+    target = _target_exe or _opencode_target()
+    if target is None:
         return False
-    for proc in psutil.process_iter(["name"]):
+    for proc in _desktop_processes(Path(target)):
         try:
-            if (proc.info.get("name") or "").lower() != "opencode.exe":
-                continue
             if _is_main_process(proc):
                 return True
         except Exception:
@@ -964,6 +1086,10 @@ def _watch_proxy(exe: Path) -> None:
         if fails <= 3:
             _start_worker("keeper", dict(WORKERS)["keeper"])
             continue
+        if not _has_desktop:
+            # Restarting the CLI would throw away the user's terminal session; leave it alone.
+            print("Локальный прокси остановился — перезапустите OpenCode, чтобы обход снова заработал.", flush=True)
+            return
         _wire_service_proxy(False)
         print("Локальный прокси остановился — перезапускаю OpenCode без прокси.", flush=True)
         global _opencode_restarting
@@ -982,9 +1108,20 @@ def _watch_proxy(exe: Path) -> None:
 
 def _opencode_proxied(exe: Path) -> bool:
     """True when the running OpenCode was started through our local proxy."""
+    try:
+        cfg = json.loads(SERVICE_FILE.read_text(encoding="utf-8"))
+        env = cfg.get("env") or {}
+        if isinstance(env, dict) and any(env.get(k) == PROXY_URL for k in PROXY_ENV_KEYS):
+            return True
+    except Exception:
+        pass
     for proc in _desktop_processes(exe):
         try:
-            if f"--proxy-server={PROXY_URL}" in " ".join(proc.cmdline() or []):
+            cmdline = " ".join(proc.cmdline() or [])
+            if f"--proxy-server={PROXY_URL}" in cmdline:
+                return True
+            proc_env = proc.environ()
+            if any(proc_env.get(k) == PROXY_URL for k in PROXY_ENV_KEYS):
                 return True
         except Exception:
             continue
@@ -999,13 +1136,16 @@ def _watch_opencode_exit(exe: Path) -> None:
     """
     while not _startup_done:
         time.sleep(0.2)
+    seen = False
     while True:
         if not _opencode_restarting:
             try:
                 alive = bool(_opencode_main_processes(exe))
             except Exception:
                 alive = True
-            if not alive:
+            if alive:
+                seen = True
+            elif seen:
                 print("OpenCode закрыт — программа завершается.", flush=True)
                 _shutdown(0)
         time.sleep(0.3)
@@ -1014,7 +1154,9 @@ def _watch_opencode_exit(exe: Path) -> None:
 def _watch_loop(exe: Path | None = None) -> int:
     """Run the two log tailers: guard.log in this thread, OpenCode's log in another."""
     threading.Thread(target=_follow_opencode, daemon=True).start()
-    if exe is not None:
+    # Only the Desktop app is "our" window: closing it ends the session. The CLI is a command the user
+    # runs and finishes, so the console must stay up between runs instead of quitting when one returns.
+    if exe is not None and _is_desktop_target(exe):
         threading.Thread(target=_watch_opencode_exit, args=(exe,), daemon=True).start()
     try:
         _follow()
@@ -1027,12 +1169,6 @@ def _watch_loop(exe: Path | None = None) -> int:
 
 def _install_repair_entry() -> None:
     """At logon, drop proxy settings left behind by a crash/reboot when no proxy is running."""
-    if sys.platform != "win32":
-        return
-    try:
-        import winreg
-    except Exception:
-        return
     if getattr(sys, "frozen", False):
         cmd = f'"{sys.executable}" --fix-stale'
     else:
@@ -1040,11 +1176,37 @@ def _install_repair_entry() -> None:
         if not py:
             return
         cmd = f'"{py}" "{SRC_DIR / "console_app.py"}" --fix-stale'
+
+    if IS_WINDOWS:
+        try:
+            import winreg
+        except Exception:
+            return
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, "OpenCodeBypassFix", 0, winreg.REG_SZ, cmd)
+        except Exception:
+            pass
+        return
+
+    # Linux: XDG autostart — same logical name and same --fix-stale flag.
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run",
-                            0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, "OpenCodeBypassFix", 0, winreg.REG_SZ, cmd)
+        autostart = Path.home() / ".config" / "autostart"
+        autostart.mkdir(parents=True, exist_ok=True)
+        entry = autostart / "OpenCodeBypassFix.desktop"
+        entry.write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Version=1.0\n"
+            "Name=OpenCodeBypassFix\n"
+            "Comment=OpenCodeBypass stale-proxy repair\n"
+            f"Exec={cmd}\n"
+            "X-GNOME-Autostart-enabled=true\n"
+            "Terminal=false\n",
+            encoding="utf-8",
+        )
     except Exception:
         pass
 
@@ -1055,14 +1217,9 @@ def _fix_stale_proxy() -> int:
         return 0
     _wire_service_proxy(False)
     # OpenCode may already be running with the dead proxy inherited at launch: reload it.
-    try:
-        import desktop_brand
-        folder = desktop_brand.desktop_dir()
-    except Exception:
-        folder = None
-    if not folder:
+    exe = _opencode_target()
+    if exe is None or not _is_desktop_target(exe):
         return 0
-    exe = folder / "OpenCode.exe"
     try:
         if _opencode_main_processes(exe):
             _close_opencode(exe)
@@ -1099,12 +1256,8 @@ def main() -> int:
         _start_tray()
         _ensure_context_guard()
         threading.Thread(target=_resume_startup, daemon=True).start()
-        try:
-            import desktop_brand
-            folder = desktop_brand.desktop_dir()
-            exe = folder / "OpenCode.exe" if folder else None
-        except Exception:
-            exe = None
+        exe = _opencode_target()
+        globals()["_has_desktop"] = _is_desktop_target(exe)
         if exe is not None:
             _target_exe = exe
             threading.Thread(target=_watch_proxy, args=(exe,), daemon=True).start()
@@ -1114,18 +1267,33 @@ def main() -> int:
     _welcome()
     _start_tray()
     _install_repair_entry()
-    threading.Thread(target=_lock_window, daemon=True).start()
-    threading.Thread(target=_keep_visible, daemon=True).start()
+    if IS_WINDOWS:
+        threading.Thread(target=_lock_window, daemon=True).start()
+        threading.Thread(target=_keep_visible, daemon=True).start()
 
     try:
-        import desktop_brand
-        folder = desktop_brand.desktop_dir()
+        exe = _opencode_target()
     except Exception as exc:
         return _fatal(f"Ошибка: {exc}")
-    if not folder:
-        return _fatal("OpenCode Desktop не найден.")
-    exe = folder / "OpenCode.exe"
+    if exe is None:
+        return _fatal("OpenCode не найден — установите OpenCode Desktop или opencode CLI.")
     _target_exe = exe
+    _has_desktop = _is_desktop_target(exe)
+
+    if not _has_desktop:
+        # Plain CLI: it belongs to the user's terminal, so the bypass starts around it without touching it.
+        workers_ok = _ensure_workers()
+        proxied = _port_open(PROXY_PORT)
+        _wire_service_proxy(proxied)
+        if proxied:
+            print(f"Прокси 127.0.0.1:{PROXY_PORT} включён для OpenCode — OpenCode уже можно запускать.", flush=True)
+        else:
+            print("Прокси не поднялся — OpenCode будет работать без обхода.", flush=True)
+        if not workers_ok:
+            print("Фоновый обход не запустился — OpenCode будет работать без обхода.", flush=True)
+        _startup_done = True
+        threading.Thread(target=_watch_proxy, args=(exe,), daemon=True).start()
+        return _watch_loop(exe)
 
     # Close OpenCode first: the workers are restarted next and the proxy blips for a moment.
     if not _close_opencode(exe):

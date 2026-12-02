@@ -1,4 +1,4 @@
-"""Zen Guard for Windows: watches OpenCode's log for quota walls and rotates /64."""
+"""Zen Guard: watches OpenCode's log for quota walls and rotates the exit address (WARP /64, VPN, Tor)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
-_SCRIPTS = Path(os.environ.get("LOCALAPPDATA", "")) / "opencodebypass" / "scripts"
 
 import fichas
 import turbo
@@ -37,6 +36,7 @@ from ouc_common import (
     trace_via_socks,
     warp_path_leaking,
 )
+
 
 POLL_SECONDS = 5
 COOLDOWN_SECONDS = 15

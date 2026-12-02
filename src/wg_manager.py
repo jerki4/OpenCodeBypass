@@ -8,8 +8,8 @@ How: wireproxy (https://github.com/windtf/wireproxy, ISC licence) runs the WireG
 and offers a local SOCKS5 proxy on 127.0.0.1:40110. No driver, no admin rights, no change to the PC.
 opencodebypass downloads one pinned release and checks its SHA-256 before using it.
 
-Files:  %LOCALAPPDATA%\\opencodebypass\\wireguard\\configs\\*.conf   the user's WireGuard files
-        %LOCALAPPDATA%\\opencodebypass\\wireguard\\bin\\wireproxy.exe
+Files:  <data dir>/opencodebypass/wireguard/configs/*.conf   the user's WireGuard files
+        <data dir>/opencodebypass/wireguard/bin/wireproxy
         %LOCALAPPDATA%\\opencodebypass\\wireguard\\state.json       which file is in use + each file's last exit IP
 """
 
@@ -378,9 +378,10 @@ def ensure_running(download_if_missing: bool = False) -> tuple[bool, str]:
         try:
             log = open(LOG_FILE, "ab")
             flags = (CREATE_NO_WINDOW | DETACHED_PROCESS) if IS_WINDOWS else 0
+            extra = {} if IS_WINDOWS else {"start_new_session": True}
             proc = subprocess.Popen([str(exe), "-c", str(RUN_CONF)], stdout=log, stderr=log,
                                     stdin=subprocess.DEVNULL, creationflags=flags, close_fds=True,
-                                    cwd=str(WG_DIR))
+                                    cwd=str(WG_DIR), **extra)
             log.close()
         except Exception as exc:
             return False, f"couldn't start wireproxy: {exc}"
@@ -400,7 +401,7 @@ def exit_ip(timeout: float = 8.0) -> str:
     """Public IP through the WireGuard tunnel ('' if it doesn't answer)."""
     if not socks_alive():
         return ""
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    curl = shutil.which("curl")
     if not curl:
         return ""
     for ep in ("https://cloudflare.com/cdn-cgi/trace", "https://1.1.1.1/cdn-cgi/trace"):

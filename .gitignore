@@ -11,6 +11,7 @@ dist/
 *.spec
 OpenCodeBypass.exe
 OpenCodeBypass.old.exe
+OpenCodeBypass
 
 # OS junk
 Thumbs.db

@@ -194,15 +194,16 @@ def run_hidden(
     args: list[str],
     timeout: float = 15.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a subprocess without spawning a visible Windows console window."""
+    """Run a subprocess without spawning a visible console window (Windows-only flag)."""
+    extra = {"creationflags": NO_WINDOW_FLAGS} if IS_WINDOWS else {}
     return subprocess.run(
         args,
         capture_output=True,
         text=True,
         errors="replace",
         timeout=timeout,
-        creationflags=NO_WINDOW_FLAGS,
         stdin=subprocess.DEVNULL,
+        **extra,
     )
 
 
@@ -683,7 +684,7 @@ def trace_warp_path(timeout: float = 6.0) -> dict:
     (Note 2026-11-16: an earlier version of this check passed --noproxy "*" with -x, which disables the
     proxy, so it reported a "leak" that was really the direct path. Fixed in 3.3.4.)
     """
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    curl = shutil.which("curl")
     if not curl:
         return {}
     isolated = current_warp_scope() == "isolated"
@@ -758,7 +759,7 @@ def next_free_reset(now: float | None = None) -> float:
 
 def trace_via_socks(host: str, port: int, timeout: float = 10.0) -> dict:
     """Cloudflare trace through a SOCKS5 proxy (used for the Tor exit). {"ip", "warp", "colo"} or {}."""
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    curl = shutil.which("curl")
     if not curl:
         return {}
     for ep in _TRACE_ENDPOINTS[:2]:
@@ -808,7 +809,7 @@ def get_egress_v6(timeout: float = 6.0) -> str:
 
 def _get_egress_v6_other(timeout: float = 6.0) -> str:
     """Egress check for the non-WARP modes (Tor / clean endpoint / custom): the old behaviour."""
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    curl = shutil.which("curl")
     endpoints = (
         "https://cloudflare.com/cdn-cgi/trace",
         "https://[2606:4700:4700::1111]/cdn-cgi/trace",

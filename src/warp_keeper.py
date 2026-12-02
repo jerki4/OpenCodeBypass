@@ -1,4 +1,4 @@
-"""Windows WARP keeper: enforces TUN mode and auto-repairs WARP connections."""
+"""WARP keeper: enforces the chosen WARP mode and auto-repairs the connection."""
 
 from __future__ import annotations
 

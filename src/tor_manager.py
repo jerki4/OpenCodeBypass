@@ -17,6 +17,7 @@ from pathlib import Path
 from ouc_common import (
     CREATE_NO_WINDOW,
     DEST_DIR,
+    IS_WINDOWS,
     L,
     append_log,
     ensure_dirs,
@@ -30,7 +31,7 @@ TOR_LOG_FILE = DEST_DIR / "logs" / "tor.log"
 TOR_DEFAULT_SOCKS_PORT = 9050
 TOR_BROWSER_SOCKS_PORT = 9150
 
-DETACHED_PROCESS = 0x00000008
+DETACHED_PROCESS = 0x00000008 if IS_WINDOWS else 0
 
 
 def is_port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.8) -> bool:
@@ -53,8 +54,39 @@ def test_socks5_alive(port: int, host: str = "127.0.0.1", timeout: float = 1.2) 
         return False
 
 
+_TOR_EXE = "tor.exe" if IS_WINDOWS else "tor"
+
+
 def find_tor_exe() -> Path | None:
-    """Locate portable or installed tor.exe across system and portable paths."""
+    """Locate portable or installed tor, across system and portable paths."""
+    if not IS_WINDOWS:
+        candidates = [
+            TOR_DIR / "tor" / _TOR_EXE,
+            TOR_DIR / "Tor" / _TOR_EXE,
+            TOR_DIR / _TOR_EXE,
+            TOR_DIR / "tor" / "tor",
+            # Tor Browser's own copy, from a .deb/.rpm/tarball install
+            Path("/usr/bin/tor"),
+            Path("/usr/local/bin/tor"),
+            Path.home() / ".local" / "bin" / "tor",
+            Path("/opt/tor-browser/Browser/TorBrowser/Tor/tor"),
+            Path("/usr/lib/tor-browser/Browser/TorBrowser/Tor/tor"),
+            Path.home() / "tor-browser" / "Browser" / "TorBrowser" / "Tor" / "tor",
+            Path.home() / "Desktop" / "tor-browser" / "Browser" / "TorBrowser" / "Tor" / "tor",
+            Path.home() / "Desktop" / "Tor Browser" / "Browser" / "TorBrowser" / "Tor" / "tor",
+        ]
+        for c in candidates:
+            if c.is_file() and os.access(c, os.X_OK):
+                return c
+        system_tor = shutil.which("tor")
+        if system_tor and os.path.isfile(system_tor):
+            return Path(system_tor)
+        if TOR_DIR.is_dir():
+            for p in TOR_DIR.rglob("tor"):
+                if p.is_file() and os.access(p, os.X_OK):
+                    return p
+        return None
+
     candidates = [
         TOR_DIR / "tor" / "tor.exe",
         TOR_DIR / "Tor" / "tor.exe",
@@ -91,8 +123,13 @@ def get_active_tor_target() -> tuple[str, int] | None:
     return None
 
 
+# The bundle name changed with the platform: the Linux one has no .exe inside, it ships a plain "tor".
+_BUNDLE_OS = "windows-x86_64" if IS_WINDOWS else "linux-x86_64"
+_FALLBACK_VERSION = "14.5.8"
+
+
 def fetch_tor_bundle_url() -> list[str]:
-    """Get list of mirror download URLs for Tor Expert Bundle."""
+    """Get list of mirror download URLs for the Tor Expert Bundle for this platform."""
     urls = []
     api_url = "https://aus1.torproject.org/torbrowser/update_3/release/downloads.json"
     req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
@@ -101,18 +138,20 @@ def fetch_tor_bundle_url() -> list[str]:
             data = json.loads(resp.read().decode("utf-8"))
             version = data.get("version")
             if version:
-                urls.append(f"https://dist.torproject.org/torbrowser/{version}/tor-expert-bundle-windows-x86_64-{version}.tar.gz")
-                urls.append(f"https://archive.org/download/tor-expert-bundle-{version}/tor-expert-bundle-windows-x86_64-{version}.tar.gz")
+                urls.append(f"https://dist.torproject.org/torbrowser/{version}/tor-expert-bundle-{_BUNDLE_OS}-{version}.tar.gz")
+                urls.append(f"https://archive.org/download/tor-expert-bundle-{version}/tor-expert-bundle-{_BUNDLE_OS}-{version}.tar.gz")
     except Exception:
         pass
 
+    v = _FALLBACK_VERSION
     urls.extend([
-        "https://archive.org/download/tor-expert-bundle-14.0.7/tor-expert-bundle-windows-x86_64-14.0.7.tar.gz",
-        "https://tor.calyxinstitute.org/dist/torbrowser/14.0.7/tor-expert-bundle-windows-x86_64-14.0.7.tar.gz",
-        "https://tor.eff.org/dist/torbrowser/14.0.7/tor-expert-bundle-windows-x86_64-14.0.7.tar.gz",
-        "https://dist.torproject.org/torbrowser/14.0.7/tor-expert-bundle-windows-x86_64-14.0.7.tar.gz",
+        f"https://dist.torproject.org/torbrowser/{v}/tor-expert-bundle-{_BUNDLE_OS}-{v}.tar.gz",
+        f"https://tor.calyxinstitute.org/dist/torbrowser/{v}/tor-expert-bundle-{_BUNDLE_OS}-{v}.tar.gz",
+        f"https://tor.eff.org/dist/torbrowser/{v}/tor-expert-bundle-{_BUNDLE_OS}-{v}.tar.gz",
+        f"https://archive.org/download/tor-expert-bundle-14.0.7/tor-expert-bundle-{_BUNDLE_OS}-14.0.7.tar.gz",
+        "https://archive.org/download/tor-expert-bundle-windows-x86_64-13.5.11/tor-expert-bundle-windows-x86_64-13.5.11.tar.gz" if IS_WINDOWS else "",
     ])
-    return urls
+    return [u for u in urls if u]
 
 
 def download_and_extract_tor() -> tuple[bool, str]:
@@ -143,12 +182,14 @@ def download_and_extract_tor() -> tuple[bool, str]:
             continue
 
     if not downloaded:
-        return False, L(f"Couldn't download Tor: {last_err or 'Network timeout'}",
-                        f"No se pudo descargar Tor: {last_err or 'la red no respondió'}")
+        hint = "" if IS_WINDOWS else " Install it with your package manager instead: sudo pacman -S tor (or apt install tor)."
+        return False, L(f"Couldn't download Tor: {last_err or 'Network timeout'}.{hint}",
+                        f"No se pudo descargar Tor: {last_err or 'la red no respondió'}.{hint}")
 
-    # Extract using system tar.exe or python tarfile fallback
+    # Extract using the system tar, or the tarfile fallback
     extracted = False
-    tar_exe = shutil.which("tar.exe") or shutil.which("tar")
+    tar_exe = shutil.which("tar.exe") if IS_WINDOWS else None
+    tar_exe = tar_exe or shutil.which("tar")
     if tar_exe:
         res = run_hidden([tar_exe, "-xf", str(tar_path), "-C", str(TOR_DIR)], timeout=30.0)
         if res.returncode == 0:
@@ -170,11 +211,11 @@ def download_and_extract_tor() -> tuple[bool, str]:
     exe = find_tor_exe()
     if exe and exe.is_file():
         return True, L(f"Tor installed at {exe}", f"Tor instalado en {exe}")
-    return False, L("Tor was unpacked but tor.exe wasn't found.", "Tor se descomprimió pero no aparece tor.exe.")
+    return False, L(f"Tor was unpacked but {_TOR_EXE} wasn't found.", f"Tor se descomprimió pero no aparece {_TOR_EXE}.")
 
 
 def is_portable_tor_running() -> bool:
-    """Check if our managed portable tor.exe process is alive."""
+    """Check if our managed portable tor process is alive."""
     if not TOR_PID_FILE.is_file():
         return False
     try:
@@ -200,7 +241,7 @@ def start_portable_tor() -> tuple[bool, str]:
             return False, msg
         exe = find_tor_exe()
         if not exe:
-            return False, L("tor.exe is missing after installing.", "Falta tor.exe después de instalar.")
+            return False, L(f"{_TOR_EXE} is missing after installing.", f"Falta {_TOR_EXE} después de instalar.")
 
     TOR_DATA_DIR.mkdir(parents=True, exist_ok=True)
     TOR_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -220,14 +261,18 @@ def start_portable_tor() -> tuple[bool, str]:
     ]
 
     try:
-        proc = subprocess.Popen(
-            args,
-            creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
-            close_fds=True,
-        )
+        if IS_WINDOWS:
+            proc = subprocess.Popen(args, creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+                                    close_fds=True, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            # Own session: closing the console must not take Tor down with it.
+            proc = subprocess.Popen(args, start_new_session=True, close_fds=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
         TOR_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
     except Exception as exc:
-        return False, L(f"Couldn't start tor.exe: {exc}", f"No se pudo iniciar tor.exe: {exc}")
+        return False, L(f"Couldn't start {_TOR_EXE}: {exc}", f"No se pudo iniciar {_TOR_EXE}: {exc}")
 
     # Wait for SOCKS port to open (up to 25s for first bootstrap)
     for _ in range(25):

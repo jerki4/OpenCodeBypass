@@ -300,7 +300,7 @@ def _windows_ipv6_resolution() -> list[str]:
 def _request(route: list[str], method: str, path: str, body: dict | None = None,
              timeout: float = 6.0) -> tuple[int, dict]:
     """(HTTP status, JSON body). Status 0 = no answer."""
-    curl = shutil.which("curl.exe") or shutil.which("curl")
+    curl = shutil.which("curl")
     if not curl:
         return 0, {}
     no_bypass = ["--noproxy", ""] if "-x" in route else []
