@@ -191,9 +191,9 @@ OpenCodeBypass/
 
 ## Репозиторий
 
-Исходники: <https://github.com/Unkn0Wms1337/OpenCodeBypass>
+Исходники: <https://github.com/jerki4/OpenCodeBypass>
 
-Готовая сборка: <https://github.com/Unkn0Wms1337/OpenCodeBypass/releases/latest>
+Готовая сборка: <https://github.com/jerki4/OpenCodeBypass/releases/latest>
 
 В этой сборке отключены все обращения к внешнему серверу автора
 (общий список адресов Turbo и анонимная статистика) — обход работает
